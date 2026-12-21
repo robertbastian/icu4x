@@ -82,6 +82,7 @@ pub(crate) struct RuleBreakIterator<
     pub(crate) remaining_input: Y::IterAttr<'s>,
     pub(crate) last_accepting_status: u8,
     pub(crate) complex: Option<C::ComplexPayloads<'data>>,
+    pub(crate) pending_symbol: Option<(Symbol, ComplexScript)>,
 }
 
 #[test]
@@ -119,6 +120,7 @@ impl<'data, 's, Y: RuleBreakType, C: ComplexHandler<Y>> RuleBreakIterator<'data,
             lookahead_positions: SmallVec::from_elem(None, data.num_lookaheads),
             last_accepting_status: 0,
             remaining_input: input,
+            pending_symbol: None,
         }
     }
 
@@ -149,56 +151,73 @@ impl<'s, Y: RuleBreakType, C: ComplexHandler<Y>> Iterator for RuleBreakIterator<
         self.lookahead_positions.fill(None);
 
         let mut complex_state = None;
+        let mut pending_symbol = self.pending_symbol.take();
 
         (self.remaining_input, self.last_accepting_status) = loop {
-            let (symbol, complex_script) = if let Some((_, next)) = iter.clone().next() {
-                self.symbol(next.into())
+            // `iter` is before the current code point, `after` is after it
+            let mut after = iter.clone();
+            let cp = after.next();
+            let (symbol, complex_script) = if let Some(s) = pending_symbol.take() {
+                s
+            } else if let Some((_, cp)) = cp {
+                self.symbol(cp.into())
             } else {
                 (SegmenterStateMachine::EOT_SYMBOL, ComplexScript::None)
             };
 
-            if complex_state.is_none()
+            if Y::CAN_CONTAIN_SA
+                && complex_script != ComplexScript::None
+                && complex_state.is_none()
                 && let Some(complex_payloads) = self.complex.as_ref()
-                && let Some(complex_payload) = C::select(complex_payloads, complex_script)
+                && let complex_payload = C::select(complex_payloads, complex_script)
+                // Without a model, the word rules can break inside the run, so it's processed
+                // code point by code point (TODO(#8613): don't rely on BREAK_AT_BOUNDARIES)
+                && (complex_payload.is_some() || !C::BREAK_AT_BOUNDARIES)
             {
-                let mut past_complex = iter.clone();
-                let mut last_complex = past_complex.clone();
-                past_complex.next();
-                while past_complex
-                    .clone()
-                    .next()
-                    .is_some_and(|(_, cp)| self.symbol(cp.into()).1 == complex_script)
-                {
-                    past_complex.next();
-                    last_complex.next();
+                // `last_complex` is before the last complex code point of the run,
+                // `past_complex` is after it
+                let mut last_complex = iter.clone();
+                let mut past_complex = after.clone();
+                loop {
+                    let mut next = past_complex.clone();
+                    match next.next() {
+                        Some((_, cp)) if self.symbol(cp.into()).1 == complex_script => {
+                            last_complex = core::mem::replace(&mut past_complex, next);
+                        }
+                        _ => break,
+                    }
                 }
 
-                let complex_breaks = C::handle(&complex_payload, &iter, &past_complex);
-                self.cache = complex_breaks.collect::<SmallVec<_>>().into_iter();
+                if let Some(complex_payload) = complex_payload {
+                    let complex_breaks = C::handle(&complex_payload, &iter, &past_complex);
+                    self.cache = complex_breaks.collect::<SmallVec<_>>().into_iter();
 
-                if C::BREAK_AT_BOUNDARIES {
-                    // `self.cache` contains a break point at the end of the run, but not at the start.
-                    // Store the position of the end of the run, and return the current position
-                    // for the start break point (unless it's 0, which we already returned earlier).
-                    self.remaining_input = past_complex;
-                    self.last_accepting_status = C::BREAK_STATUS;
-                    return if state == SegmenterStateMachine::START_STATE {
-                        self.cache.next()
+                    if C::BREAK_AT_BOUNDARIES {
+                        // `self.cache` contains a break point at the end of the run, but not at the start.
+                        // Store the position of the end of the run, and return the current position
+                        // for the start break point (unless it's 0, which we already returned earlier).
+                        self.remaining_input = past_complex;
+                        self.last_accepting_status = C::BREAK_STATUS;
+                        return if state == SegmenterStateMachine::START_STATE {
+                            self.cache.next()
+                        } else {
+                            Some(Y::offset(&iter))
+                        };
                     } else {
-                        Some(Y::offset(&iter))
-                    };
-                } else {
-                    // Remove the break point at the end of the run, and store `last_complex`, the location
-                    // of the last complex code point of the run. We'll later restart the state machine
-                    // from this code point, in order to correctly break after it.
-                    self.cache.next_back();
-                    complex_state = Some(last_complex);
+                        // Remove the break point at the end of the run, and store `last_complex`, the location
+                        // of the last complex code point of the run. We'll later restart the state machine
+                        // from this code point, in order to correctly break after it.
+                        self.cache.next_back();
+                        complex_state = Some(last_complex);
 
-                    // We keep running the state machine to figure out if there's a break point at the start.
+                        // We keep running the state machine to figure out if there's a break point at the start.
+                    }
+                } else if Y::offset(&last_complex) != Y::offset(&iter) {
+                    // Without a model, the rules don't break inside the run, and only its first
+                    // and last code points matter. Skip to the last one.
+                    after = last_complex;
                 }
             }
-
-            iter.next();
 
             if let Some(next_state) = self
                 .data
@@ -209,8 +228,14 @@ impl<'s, Y: RuleBreakType, C: ComplexHandler<Y>> Iterator for RuleBreakIterator<
                 state = next_state;
             } else {
                 // No transition, the break point is the last accepting state
+                if !Y::is_empty(&iter) && Y::offset(&last_accepting) == Y::offset(&iter) {
+                    // The next call starts at the current code point
+                    self.pending_symbol = Some((symbol, complex_script));
+                }
                 break (last_accepting, last_accepting_status);
             }
+
+            iter = after;
 
             let (acceptance, lookahead) = self
                 .data
@@ -247,6 +272,7 @@ impl<'s, Y: RuleBreakType, C: ComplexHandler<Y>> Iterator for RuleBreakIterator<
             && let Some(last_complex_cp) = complex_state
         {
             self.remaining_input = last_complex_cp;
+            self.pending_symbol = None;
             // return the complex break if it's before the break we calculated using the state machine
             if first_complex_break < break_index {
                 self.last_accepting_status = C::BREAK_STATUS;

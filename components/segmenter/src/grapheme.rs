@@ -60,6 +60,7 @@ impl<'data, 's, Y: RuleBreakType> GraphemeClusterBreakIterator<'data, 's, Y> {
                     remaining_input: iter.remaining_input.clone(),
                     last_accepting_status: iter.last_accepting_status,
                     complex: iter.complex,
+                    pending_symbol: iter.pending_symbol,
                 })
             }
         };

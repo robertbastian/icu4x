@@ -176,6 +176,12 @@ const TH_DICT: &DataMarkerAttributes = DataMarkerAttributes::from_str_or_panic("
 const CJ_DICT: &DataMarkerAttributes = DataMarkerAttributes::from_str_or_panic("cjdict");
 
 impl<'data> ComplexPayloadsBorrowed<'data> {
+    // We don't want to inline this function because the compiler likes to put
+    // the complex payloads in registers while kicking out variables of the state
+    // machine loop. As complex segmentation is comparably expensive anyway, there's
+    // little harm in loading these from the stack.
+    #[cold]
+    #[inline(never)]
     pub(crate) fn select(
         &self,
         complex_script: ComplexScript,
